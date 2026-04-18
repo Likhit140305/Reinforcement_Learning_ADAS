@@ -1,0 +1,11 @@
+pygame
+matplotlib
+numpy
+scipy
+pandas
+opencv-python
+scikit-learn
+PyQt5
+seaborn
+networkx
+pywin32
