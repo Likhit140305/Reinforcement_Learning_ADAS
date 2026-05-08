@@ -1,4 +1,4 @@
-# Simulation parameters
+# Simulation parameters and configuration
 SIMULATION_CONFIG = {
     # Timing parameters
     'sensor_update_rate': 0.1,  # seconds between cycles
