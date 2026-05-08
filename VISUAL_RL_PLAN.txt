@@ -1,10 +1,9 @@
-================================================================================
   ADAS Visual RL — CNN + DQN Integration Plan
   ADAS RL Term Project | Sem VI
-================================================================================
+
 
 OBJECTIVE
----------
+
 Convert the ADAS RL project from a tabular Q-learning agent (that was "visually
 blind") into a full Visual RL system where the CNN agent learns to drive by
 SEEING the rendered Pygame scene as raw 84x84 RGB pixels — just like it would
@@ -13,10 +12,8 @@ perceive camera frames in the CARLA simulator.
 The trained CNN model (.h5) slots directly into CARLA via the existing
 carla_visual_main.py pipeline, requiring zero changes to CARLA code.
 
-
-================================================================================
 WHAT WAS THERE BEFORE (and is kept)
-================================================================================
+
 
 - adas_rl_gui.py    : Tabular Q-agent (QAgent) — hand-crafted state buckets,
                       Q-table lookup. Pygame renders visuals for humans only.
@@ -30,9 +27,8 @@ WHAT WAS THERE BEFORE (and is kept)
 
 - Q-table path UNTOUCHED — default behaviour unchanged.
 
-================================================================================
+
 WHAT WE ARE ADDING / CHANGING
-================================================================================
 
 FILE 1: requirements.txt
   - Add tensorflow>=2.12
@@ -112,9 +108,7 @@ FILE 3: rl_visual_agent.py  [SMALL FIX]
   - Update _cnn_policy() to handle linear Q-value output (normalize for
     confidence score display in CARLA)
 
-================================================================================
 END-TO-END WORKFLOW AFTER IMPLEMENTATION
-================================================================================
 
 STEP 1 — Train CNN in GUI:
   python adas_rl_gui.py --agent cnn --episodes 2000 --no-gui
@@ -134,9 +128,8 @@ STEP 3 — Evaluate in CARLA (already supported, zero changes to CARLA code):
     → Agent drives in full CARLA photorealistic simulation
     → Reward, collision, TTC metrics logged per episode
 
-================================================================================
 TECHNICAL NOTES
-================================================================================
+
 
 - Training speed: ~10ms/step (CNN inference) vs <1ms (Q-table).
   Expect ~500+ episodes before meaningful policy emerges with pixel input.
@@ -154,9 +147,8 @@ TECHNICAL NOTES
 - Best model saved as: cnn_model_best.h5
   Final model saved as: cnn_model_final.h5
 
-================================================================================
 FILES SUMMARY
-================================================================================
+
 
   requirements.txt      ADD  tensorflow>=2.12
   adas_rl_gui.py        ADD  capture_frame, ReplayBuffer, DQNAgent,
@@ -164,4 +156,4 @@ FILES SUMMARY
                              updated main/argparse
   rl_visual_agent.py    FIX  action vocab alignment, Q-value confidence
 
-================================================================================
+
