@@ -1,6 +1,5 @@
 """
 carla_visual_main.py — CARLA Visual RL Integration Entry Point
-==============================================================
 Standalone main loop that ties:
     CarlaEnvironment  →  VisualRLAgent  →  PathPlanner (safety shield)
     →  CarlaEnvironment.apply_action()
@@ -34,9 +33,7 @@ import matplotlib
 matplotlib.use("Agg")   # non-interactive backend – safe for CARLA thread
 import matplotlib.pyplot as plt
 
-# ---------------------------------------------------------------------------
 # Local imports
-# ---------------------------------------------------------------------------
 from config import SIMULATION_CONFIG, SYSTEM_CONFIG, CARLA_CONFIG
 from Vehicle_State import VehicleState
 from planning_module import PathPlanner, PerceptionStub
@@ -50,9 +47,8 @@ from rtos_metrics import RTOSMetricsTracker
 _RC = SYSTEM_CONFIG.get('rtos', {})
 
 
-# ---------------------------------------------------------------------------
 # Logging setup
-# ---------------------------------------------------------------------------
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s — %(message)s",
@@ -61,9 +57,7 @@ logging.basicConfig(
 logger = logging.getLogger("carla_visual_main")
 
 
-# ---------------------------------------------------------------------------
 # Helper: build VehicleState from CARLA telemetry
-# ---------------------------------------------------------------------------
 
 def build_vehicle_state(
     speed_kmh: float,
@@ -82,9 +76,7 @@ def build_vehicle_state(
     return vs
 
 
-# ---------------------------------------------------------------------------
 # Helper: console status line
-# ---------------------------------------------------------------------------
 
 def _status_line(
     cycle: int,
@@ -108,9 +100,7 @@ def _status_line(
     )
 
 
-# ---------------------------------------------------------------------------
 # CarlaVisualRLLoop — main orchestrator
-# ---------------------------------------------------------------------------
 
 class CarlaVisualRLLoop:
     """
@@ -209,15 +199,12 @@ class CarlaVisualRLLoop:
         signal.signal(signal.SIGTERM, self._signal_handler)
 
 
-    # ------------------------------------------------------------------
     # Signal handling
-    # ------------------------------------------------------------------
 
     def _signal_handler(self, signum, frame):
         logger.info("Shutdown signal received — stopping …")
         self._running = False
 
-    # ------------------------------------------------------------------
     # Episode management
     # ------------------------------------------------------------------
 
