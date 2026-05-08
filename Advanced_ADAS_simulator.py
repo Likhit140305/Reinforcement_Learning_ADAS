@@ -10,7 +10,6 @@ from sensor_radar import RadarSimulator
 from Vehicle_State import VehicleState
 from planning_module import PathPlanner
 from controller import VehicleController
-
 # Import our new advanced components
 from process_manager import (
     AdvancedProcessManager, TaskPriority, Message, MessageType, 
