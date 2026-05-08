@@ -1,0 +1,6 @@
+episode,total_reward,collisions,deadline_misses,control_latency_mean_ms,control_latency_max_ms,perception_delay_mean_ms,perception_delay_max_ms,steps,terminated_reason
+1,127.0,1,0,24.342,48.538,0.016,0.072,173,collision
+2,-2106.0,0,0,24.241,285.48,0.025,0.283,2494,timeout
+3,162.0,1,0,23.47,38.981,0.023,0.257,212,collision
+4,197.0,1,0,24.504,43.978,0.019,0.078,243,collision
+5,-2512.0,0,0,23.91,83.892,0.025,0.25,2513,timeout

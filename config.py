@@ -36,6 +36,49 @@ SYSTEM_CONFIG = {
         'default_speed': 50,
         'max_speed': 100,
         'safe_distance': 10
+    },
+
+    # ── RTOS Task Model ──────────────────────────────────────────────────────
+    # Defines the six standard ADAS tasks used by RTOSScheduler.
+    # All times in milliseconds.
+    'rtos': {
+        # Task periods (how often each task fires)
+        'sensor_period_ms':      50,    # 20 Hz  — raw sensor sampling
+        'perception_period_ms':  100,   # 10 Hz  — object detection / scene parsing
+        'rl_period_ms':          100,   # 10 Hz  — RL decision inference
+        'planner_period_ms':     20,    # 50 Hz  — safety planner / override check
+        'control_period_ms':     20,    # 50 Hz  — actuator command (CRITICAL)
+        'gui_period_ms':         200,   # 5  Hz  — display / logging (LOW)
+
+        # Task priorities (lower number = higher priority)
+        'sensor_priority':       2,
+        'perception_priority':   3,
+        'rl_priority':           3,
+        'planner_priority':      1,     # high — safety override
+        'control_priority':      1,     # high — actuator deadlines
+        'gui_priority':          5,     # low
+
+        # Hard / soft deadlines
+        'control_deadline_ms':      25,   # HARD: miss → episode stress flag
+        'perception_deadline_ms':  120,   # SOFT: stale data penalty
+        'rl_deadline_ms':          120,   # SOFT
+
+        # Jitter simulation (uniform random added to exec time)
+        'jitter_range_ms':  5.0,          # ± 0–5 ms of timing noise
+
+        # Nominal execution times (base, before jitter)
+        'sensor_exec_ms':      2.0,
+        'perception_exec_ms': 20.0,       # includes 10–30 ms processing sim
+        'rl_exec_ms':          3.0,
+        'planner_exec_ms':     2.0,
+        'control_exec_ms':     1.5,
+        'gui_exec_ms':         4.0,
+
+        # Episode termination: how many consecutive deadline misses end an ep
+        'max_consecutive_deadline_misses': 10,
+
+        # Staleness threshold: perception data older than this (ms) → penalty
+        'staleness_threshold_ms': 150,
     }
 }
 

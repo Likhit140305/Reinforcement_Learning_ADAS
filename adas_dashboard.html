@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ADAS Neural Dashboard | Production Grade</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600;800&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-base: #030408;
+            --bg-panel: rgba(12, 17, 28, 0.55);
+            --border-glass: rgba(0, 255, 255, 0.08);
+            --border-glow: rgba(0, 255, 255, 0.2);
+            --neon-blue: #00e5ff;
+            --neon-cyan: #00ffff;
+            --neon-purple: #b366ff;
+            --risk-high: #ff3333;
+            --risk-high-glow: rgba(255, 51, 51, 0.4);
+            --risk-med: #ffaa00;
+            --risk-med-glow: rgba(255, 170, 0, 0.3);
+            --risk-low: #00e676;
+            --text-main: #f8fafc;
+            --text-light: #ffffff;
+            --text-muted: #64748b;
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background-color: var(--bg-base);
+            background-image: 
+                radial-gradient(ellipse at top right, rgba(0, 229, 255, 0.05) 0%, transparent 50%),
+                radial-gradient(ellipse at bottom left, rgba(179, 102, 255, 0.03) 0%, transparent 50%);
+            color: var(--text-main);
+            font-family: 'Inter', sans-serif;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            letter-spacing: 0.3px;
+        }
+
+        /* Top Status Bar */
+        .status-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0.8rem 2.5rem;
+            background: linear-gradient(180deg, rgba(8, 12, 20, 0.9) 0%, rgba(5, 8, 15, 0.7) 100%);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+            box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+            z-index: 10;
+        }
+
+        .status-section {
+            display: flex;
+            align-items: center;
+            gap: 1.5rem;
+        }
+
+        .status-item {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.85rem;
+            font-weight: 600;
+            position: relative;
+        }
+        
+        .separator {
+            width: 1px;
+            height: 24px;
+            background: linear-gradient(180deg, transparent, rgba(255,255,255,0.15), transparent);
+        }
+
+        .status-label {
+            color: var(--text-muted);
+            font-family: 'Inter', sans-serif;
+            font-size: 0.75rem;
+            font-weight: 500;
+            text-transform: uppercase;
+            letter-spacing: 1.5px;
+        }
+
+        .status-val.cyan { color: var(--neon-cyan); text-shadow: 0 0 10px rgba(0, 255, 255, 0.4); }
+        .status-val.purple { color: var(--neon-purple); text-shadow: 0 0 10px rgba(179, 102, 255, 0.4); }
+        .status-val.green { color: var(--risk-low); }
+        .status-val.red { color: var(--risk-high); text-shadow: 0 0 10px var(--risk-high-glow); }
+
+        .active-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: var(--risk-low);
+            box-shadow: 0 0 12px var(--risk-low);
+            animation: pulse-green 2s infinite;
+        }
+        
+        .level-bars {
+            display: flex;
+            gap: 2px;
+            height: 12px;
+            align-items: flex-end;
+        }
+        .level-bars div { width: 4px; background: rgba(255,255,255,0.2); border-radius: 1px; }
+        .level-bars div:nth-child(1) { height: 4px; background: var(--risk-high); box-shadow: 0 0 5px var(--risk-high);}
+        .level-bars div:nth-child(2) { height: 8px; background: var(--risk-high); box-shadow: 0 0 5px var(--risk-high);}
+        .level-bars div:nth-child(3) { height: 12px; background: var(--risk-high); box-shadow: 0 0 8px var(--risk-high);}
+
+        /* Main Grid */
+        .dashboard-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            grid-template-rows: 1.1fr 0.9fr;
+            gap: 1.5rem;
+            padding: 1.5rem 2.5rem;
+            flex: 1;
+            overflow: hidden;
+        }
+
+        /* Glassmorphism Panels */
+        .panel {
+            background: var(--bg-panel);
+            border: 1px solid var(--border-glass);
+            border-radius: 16px;
+            padding: 1.5rem;
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            box-shadow: 
+                0 10px 40px -10px rgba(0, 0, 0, 0.8),
+                inset 0 1px 0 rgba(255, 255, 255, 0.02);
+            display: flex;
+            flex-direction: column;
+            position: relative;
+            z-index: 1;
+        }
+        
+        .panel::before {
+            content: '';
+            position: absolute;
+            top: 0; left: 10%; right: 10%; height: 1px;
+            background: linear-gradient(90deg, transparent, rgba(0, 255, 255, 0.3), transparent);
+            z-index: -1;
+        }
+        
+        .panel.hero {
+            background: linear-gradient(135deg, rgba(20, 16, 20, 0.7) 0%, rgba(10, 8, 12, 0.8) 100%);
+            border-color: rgba(255, 51, 51, 0.15);
+            box-shadow: 0 15px 50px -10px rgba(0,0,0,0.9), inset 0 0 40px rgba(255, 51, 51, 0.03);
+        }
+
+        .panel-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1.25rem;
+        }
+
+        .panel-title {
+            font-size: 0.85rem;
+            font-weight: 700;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 2.5px;
+            display: flex;
+            align-items: center;
+            gap: 0.6rem;
+        }
+
+        .panel-title::before {
+            content: '';
+            display: block;
+            width: 4px;
+            height: 14px;
+            background-color: var(--neon-cyan);
+            border-radius: 2px;
+            box-shadow: 0 0 8px var(--neon-cyan);
+        }
+        
+        .panel.hero .panel-title::before {
+            background-color: var(--risk-high);
+            box-shadow: 0 0 8px var(--risk-high);
+        }
+
+        /* 1. Perception Panel */
+        .obj-list { display: flex; flex-direction: column; gap: 0.75rem; margin-bottom: 1.2rem; }
+        .obj-card {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: linear-gradient(90deg, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0.01) 100%);
+            border: 1px solid rgba(255,255,255,0.02);
+            border-radius: 8px;
+            padding: 0.75rem 1rem;
+            position: relative;
+            overflow: hidden;
+        }
+        .obj-card::after {
+            content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+        }
+        .obj-card.vehicle::after { background: var(--neon-cyan); box-shadow: 0 0 10px var(--neon-cyan); }
+        .obj-card.pedestrian::after { background: var(--risk-med); box-shadow: 0 0 10px var(--risk-med); }
+        .obj-card.obstacle::after { background: var(--risk-high); box-shadow: 0 0 10px var(--risk-high); }
+        
+        .obj-left { display: flex; align-items: center; gap: 1rem; }
+        .obj-icon { font-size: 1.2rem; filter: drop-shadow(0 0 4px rgba(255,255,255,0.3)); }
+        .obj-name { font-weight: 600; font-size: 0.95rem; letter-spacing: 0.5px; }
+        
+        .obj-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+        .obj-stats { font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; color: var(--text-light); }
+        .obj-stats span { color: var(--text-muted); }
+        
+        .dist-bar-bg { width: 80px; height: 3px; background: rgba(255,255,255,0.1); border-radius: 2px; overflow: hidden; }
+        .dist-bar-fill { height: 100%; }
+
+        .conf-badge {
+            font-family: 'JetBrains Mono';
+            font-size: 0.7rem;
+            padding: 2px 6px;
+            border-radius: 4px;
+            background: rgba(0, 255, 255, 0.1);
+            border: 1px solid rgba(0, 255, 255, 0.2);
+            color: var(--neon-cyan);
+        }
+
+        .lane-section { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+        .lane-box {
+            border: 1px dashed var(--neon-cyan);
+            background: rgba(0, 255, 255, 0.02);
+            padding: 0.8rem;
+            border-radius: 8px;
+            text-align: center;
+            box-shadow: inset 0 0 15px rgba(0,255,255,0.05);
+        }
+        .lane-lbl { font-size: 0.7rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4px;}
+        .lane-val { color: var(--neon-cyan); font-weight: 600; font-size: 0.9rem; letter-spacing: 1px;}
+        
+        .offset-indicator {
+            margin-top: 1rem;
+            background: rgba(0,0,0,0.3);
+            padding: 0.8rem;
+            border-radius: 8px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 8px;
+        }
+        .offset-text { font-family: 'JetBrains Mono'; font-size: 0.8rem; color: var(--text-muted); }
+        .offset-text span { color: var(--text-light); font-weight: 600;}
+        .offset-bar-track { width: 100%; height: 2px; background: rgba(255,255,255,0.1); position: relative; }
+        .offset-bar-center { position: absolute; left: 50%; top: -4px; width: 2px; height: 10px; background: var(--text-muted); }
+        .offset-bar-dot { position: absolute; left: 55%; top: -3px; width: 8px; height: 8px; background: var(--neon-cyan); border-radius: 50%; box-shadow: 0 0 8px var(--neon-cyan); }
+
+
+        /* 2. Threat Analysis (Hero) */
+        .threat-hero-card {
+            background: radial-gradient(circle at 50% 50%, rgba(255, 51, 51, 0.15) 0%, rgba(25, 5, 5, 0.4) 100%);
+            border: 1px solid rgba(255, 51, 51, 0.3);
+            border-radius: 12px;
+            padding: 2rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1.5rem;
+            box-shadow: 0 0 40px rgba(255, 51, 51, 0.1);
+        }
+        .risk-lbl { color: #ff8080; font-size: 0.8rem; font-weight: 600; letter-spacing: 2px; text-transform: uppercase; margin-bottom: 8px;}
+        .risk-val { 
+            font-size: 4rem; 
+            font-weight: 800; 
+            color: var(--risk-high); 
+            line-height: 1;
+            text-shadow: 0 0 30px var(--risk-high-glow);
+            animation: pulseRed 1.5s ease-in-out infinite alternate;
+        }
+        @keyframes pulseRed {
+            0% { text-shadow: 0 0 15px rgba(255,51,51,0.4); transform: scale(1); }
+            100% { text-shadow: 0 0 40px rgba(255,51,51,0.8); transform: scale(1.02); }
+        }
+        
+        .ttc-container { text-align: right; }
+        .ttc-lbl { color: rgba(255,255,255,0.5); font-size: 0.75rem; letter-spacing: 1px; margin-bottom: 4px; text-transform: uppercase;}
+        .ttc-val { font-family: 'JetBrains Mono'; font-size: 2.8rem; font-weight: 800; color: #fff;}
+        .ttc-unit { font-size: 1.2rem; color: #ff8080;}
+
+        .sev-score { margin-bottom: 1.5rem; }
+        .sev-header { display: flex; justify-content: space-between; margin-bottom: 8px; font-size: 0.8rem;}
+        .sev-track { width: 100%; height: 8px; background: rgba(0,0,0,0.5); border-radius: 4px; overflow: hidden; box-shadow: inset 0 1px 3px rgba(0,0,0,0.8);}
+        .sev-fill { height: 100%; width: 85%; background: linear-gradient(90deg, var(--risk-low), var(--risk-med), var(--risk-high)); box-shadow: 0 0 10px var(--risk-high-glow);}
+
+        .risk-pills { display: flex; gap: 1rem; }
+        .pill {
+            padding: 0.5rem 1rem;
+            border-radius: 30px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            letter-spacing: 0.5px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            background: rgba(255,255,255,0.03);
+            border: 1px solid rgba(255,255,255,0.05);
+        }
+        .pill::before { content: ''; width: 6px; height: 6px; border-radius: 50%; }
+        .pill.warn::before { background: var(--risk-med); box-shadow: 0 0 8px var(--risk-med);}
+        .pill.warn { border-color: rgba(255,170,0,0.3); color: #fff;}
+        .pill.safe::before { background: var(--risk-low); box-shadow: 0 0 8px var(--risk-low);}
+        .pill.safe { border-color: rgba(0,230,118,0.3); color: #fff;}
+
+
+        /* 3. Decision Panel */
+        .decision-hero {
+            background: rgba(255, 51, 51, 0.05);
+            border: 1px solid rgba(255, 51, 51, 0.2);
+            border-radius: 12px;
+            padding: 2rem;
+            text-align: center;
+            margin-bottom: 1.2rem;
+            position: relative;
+            box-shadow: 0 0 30px rgba(255,51,51,0.05);
+        }
+        .dec-lbl { color: var(--text-muted); font-size: 0.75rem; letter-spacing: 3px; font-weight: 600; margin-bottom: 0.8rem;}
+        .dec-action { 
+            font-size: 3.2rem; 
+            font-weight: 800; 
+            color: #ffffff; 
+            letter-spacing: 2px; 
+            margin-bottom: 1rem;
+            text-shadow: 0 0 20px rgba(255,51,51,0.8);
+        }
+        .dec-reason {
+            display: inline-flex;
+            align-items: center;
+            background: rgba(255,51,51,0.1);
+            padding: 0.4rem 1rem;
+            border-radius: 6px;
+            border: 1px solid rgba(255,51,51,0.2);
+            font-family: 'JetBrains Mono';
+            font-size: 0.85rem;
+            color: #ffb3b3;
+            letter-spacing: 0.5px;
+        }
+
+        .dec-pipeline {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            gap: 0.5rem;
+            margin-bottom: 1.5rem;
+        }
+        .pipe-node {
+            font-size: 0.7rem;
+            padding: 4px 10px;
+            background: rgba(255,255,255,0.05);
+            border-radius: 4px;
+            color: var(--text-muted);
+            font-family: 'JetBrains Mono';
+        }
+        .pipe-node.focus { background: rgba(255,51,51,0.15); color: #ff9999; border: 1px solid rgba(255,51,51,0.3);}
+        .pipe-arr { color: var(--text-muted); font-size: 0.8rem;}
+
+        .rejected-actions { display: flex; gap: 1rem; }
+        .rej-item {
+            flex: 1;
+            padding: 0.8rem;
+            background: rgba(0,0,0,0.2);
+            border: 1px solid rgba(255,255,255,0.05);
+            border-radius: 8px;
+            opacity: 0.5;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .rej-item span { font-size: 0.85rem; font-weight: 500; }
+        .rej-item .status { font-family: 'JetBrains Mono'; font-size: 0.75rem; color: var(--text-muted); }
+
+
+        /* 4. System Flow Panel */
+        .flow-container {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 1rem;
+            position: relative;
+        }
+        
+        .flow-track {
+            position: absolute;
+            top: 50%;
+            left: 5%;
+            right: 5%;
+            height: 2px;
+            background: rgba(255,255,255,0.05);
+            z-index: 0;
+        }
+        .flow-track-active {
+            position: absolute;
+            top: 50%;
+            left: 5%;
+            width: 60%;
+            height: 2px;
+            background: linear-gradient(90deg, rgba(0,255,255,0.5), transparent);
+            z-index: 0;
+            box-shadow: 0 0 10px rgba(0,255,255,0.4);
+        }
+
+        .flow-nodes {
+            display: flex;
+            justify-content: space-between;
+            width: 100%;
+            z-index: 1;
+        }
+
+        .sf-node {
+            background: #0a0e17;
+            border: 1px solid rgba(255,255,255,0.1);
+            width: 85px;
+            height: 85px;
+            border-radius: 12px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.5);
+            transition: all 0.3s;
+        }
+        .sf-node svg { width: 24px; height: 24px; stroke: var(--text-muted); stroke-width: 1.5;}
+        .sf-lbl { font-size: 0.7rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px;}
+
+        .sf-node.active-plan {
+            border-color: var(--risk-high);
+            background: rgba(255,51,51,0.05);
+            transform: scale(1.1);
+            box-shadow: 0 0 25px rgba(255,51,51,0.2);
+        }
+        .sf-node.active-plan svg { stroke: var(--risk-high); filter: drop-shadow(0 0 5px rgba(255,51,51,0.8));}
+        .sf-node.active-plan .sf-lbl { color: var(--text-light); }
+
+        .sf-node.active {
+            border-color: var(--neon-cyan);
+            background: rgba(0,255,255,0.05);
+            transform: scale(1.05);
+            box-shadow: 0 0 20px rgba(0,255,255,0.15);
+        }
+        .sf-node.active svg { stroke: var(--neon-cyan); filter: drop-shadow(0 0 5px rgba(0,255,255,0.8));}
+        .sf-node.active .sf-lbl { color: var(--text-light); }
+
+        @keyframes pulse-green {
+            0% { box-shadow: 0 0 0 0 rgba(0, 230, 118, 0.4); }
+            70% { box-shadow: 0 0 0 8px rgba(0, 230, 118, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(0, 230, 118, 0); }
+        }
+
+    </style>
+</head>
+<body>
+
+    <!-- Top Status Bar -->
+    <div class="status-bar">
+        <div class="status-section">
+            <div class="status-item">
+                <span class="status-label">SPEED</span>
+                <span class="status-val cyan" style="font-size: 1.1rem;">45 km/h</span>
+            </div>
+            <div class="separator"></div>
+            <div class="status-item">
+                <span class="status-label">MODE</span>
+                <span class="status-val purple">AUTONOMOUS</span>
+            </div>
+        </div>
+        
+        <div class="status-section">
+            <div class="status-item">
+                <span class="status-label">SYS_TIME</span>
+                <span class="status-val" style="color: #fff; font-weight: 400" id="clock">00:00:00.000</span>
+            </div>
+            <div class="separator"></div>
+            <div class="status-item">
+                <span class="status-label">SAFETY LEVEL</span>
+                <span class="status-val red">HIGH RISK</span>
+                <div class="level-bars">
+                    <div></div><div></div><div></div>
+                </div>
+            </div>
+            <div class="separator"></div>
+            <div class="status-item">
+                <span class="status-label">SYSTEM STATUS</span>
+                <span class="status-val green">ACTIVE</span>
+                <div class="active-dot"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main Grid -->
+    <div class="dashboard-grid">
+        
+        <!-- 1. Perception Panel -->
+        <div class="panel">
+            <div class="panel-header">
+                <div class="panel-title">PERCEPTION OUTPUT</div>
+            </div>
+            
+            <div class="obj-list">
+                <div class="obj-card vehicle">
+                    <div class="obj-left">
+                        <span class="obj-icon">🚗</span>
+                        <span class="obj-name">Vehicle</span>
+                    </div>
+                    <div class="obj-right">
+                        <div class="obj-stats">12.4m <span>|</span> -5.2 m/s</div>
+                        <div class="dist-bar-bg"><div class="dist-bar-fill" style="width: 40%; background: var(--neon-cyan);"></div></div>
+                    </div>
+                    <div style="position: absolute; left: 45%; top: 30%;" class="conf-badge">92%</div>
+                </div>
+
+                <div class="obj-card pedestrian">
+                    <div class="obj-left">
+                        <span class="obj-icon">🚶</span>
+                        <span class="obj-name">Pedestrian</span>
+                    </div>
+                    <div class="obj-right">
+                        <div class="obj-stats">8.1m <span>|</span> +1.2 m/s</div>
+                        <div class="dist-bar-bg"><div class="dist-bar-fill" style="width: 70%; background: var(--risk-med);"></div></div>
+                    </div>
+                </div>
+
+                <div class="obj-card obstacle">
+                    <div class="obj-left">
+                        <span class="obj-icon">⚠️</span>
+                        <span class="obj-name">Static Obstacle</span>
+                    </div>
+                    <div class="obj-right">
+                        <div class="obj-stats">15.0m <span>|</span> Static</div>
+                        <div class="dist-bar-bg"><div class="dist-bar-fill" style="width: 30%; background: var(--risk-high);"></div></div>
+                    </div>
+                    <div style="position: absolute; left: 52%; top: 30%;" class="conf-badge" style="color: var(--risk-high); border-color: rgba(255,51,51,0.3); background: rgba(255,51,51,0.1)">98%</div>
+                </div>
+            </div>
+
+            <div class="lane-section">
+                <div class="lane-box">
+                    <div class="lane-lbl">LEFT LANE</div>
+                    <div class="lane-val">DETECTED</div>
+                </div>
+                <div class="lane-box">
+                    <div class="lane-lbl">RIGHT LANE</div>
+                    <div class="lane-val">DETECTED</div>
+                </div>
+            </div>
+            
+            <div class="offset-indicator">
+                <div class="offset-text">LANE OFFSET: <span>0.2m</span></div>
+                <div class="offset-bar-track">
+                    <div class="offset-bar-center"></div>
+                    <div class="offset-bar-dot"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 2. Threat Analysis (Hero Panel) -->
+        <div class="panel hero">
+            <div class="panel-header">
+                <div class="panel-title" style="color: #fff">THREAT ANALYSIS</div>
+            </div>
+            
+            <div class="threat-hero-card">
+                <div>
+                    <div class="risk-lbl">COLLISION RISK</div>
+                    <div class="risk-val">HIGH</div>
+                </div>
+                <div class="ttc-container">
+                    <div class="ttc-lbl">TIME TO COLLISION</div>
+                    <div class="ttc-val">1.8<span class="ttc-unit">s</span></div>
+                </div>
+            </div>
+
+            <div class="sev-score">
+                <div class="sev-header">
+                    <span style="color: var(--text-light); font-weight: 600;">SEVERITY SCORE</span>
+                    <span style="font-family: 'JetBrains Mono'; font-weight: 800; color: #fff;">0.85</span>
+                </div>
+                <div class="sev-track"><div class="sev-fill"></div></div>
+            </div>
+
+            <div class="risk-pills">
+                <div class="pill warn">High-Speed Approach</div>
+                <div class="pill safe">Lane Departure</div>
+            </div>
+        </div>
+
+        <!-- 3. Decision Panel -->
+        <div class="panel">
+            <div class="panel-header">
+                <div class="panel-title">DECISION SYSTEM</div>
+            </div>
+            
+            <div class="decision-hero">
+                <div class="dec-lbl">CURRENT ACTION COMMAND</div>
+                <div class="dec-action">EMERGENCY BRAKE</div>
+                
+                <div class="dec-pipeline">
+                    <div class="pipe-node">Obstacle</div>
+                    <div class="pipe-arr">→</div>
+                    <div class="pipe-node focus">TTC &lt; 2.0s</div>
+                    <div class="pipe-arr">→</div>
+                    <div class="pipe-node focus">Risk: HIGH</div>
+                </div>
+                
+                <div class="dec-reason">❱ REASON: Collision Imminent (TTC 1.8s)</div>
+            </div>
+
+            <div class="rejected-actions">
+                <div class="rej-item">
+                    <span>Maintain Speed</span>
+                    <span class="status">[UNSAFE]</span>
+                </div>
+                <div class="rej-item">
+                    <span>Lane Change</span>
+                    <span class="status">[REJECTED]</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- 4. System Flow Panel -->
+        <div class="panel">
+            <div class="panel-header">
+                <div class="panel-title">ADAS PIPELINE (REAL-TIME)</div>
+            </div>
+            
+            <div class="flow-container">
+                <div class="flow-track"></div>
+                <!-- Animated active line reaching up to planning -->
+                <div class="flow-track-active"></div> 
+                
+                <div class="flow-nodes">
+                    <div class="sf-node">
+                        <svg viewBox="0 0 24 24" fill="none"><path d="M12 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                        <span class="sf-lbl">Sensors</span>
+                    </div>
+                    
+                    <div class="sf-node">
+                        <svg viewBox="0 0 24 24" fill="none"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg>
+                        <span class="sf-lbl">Percept</span>
+                    </div>
+
+                    <div class="sf-node active-plan">
+                        <svg viewBox="0 0 24 24" fill="none"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                        <span class="sf-lbl">Threat</span>
+                    </div>
+
+                    <div class="sf-node active-plan">
+                        <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>
+                        <span class="sf-lbl">Planning</span>
+                    </div>
+
+                    <div class="sf-node">
+                        <svg viewBox="0 0 24 24" fill="none"><path d="M12 2v20"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+                        <span class="sf-lbl">Control</span>
+                    </div>
+
+                    <div class="sf-node">
+                        <svg viewBox="0 0 24 24" fill="none"><rect x="2" y="7" width="20" height="11" rx="2" ry="2"/><circle cx="6.5" cy="18.5" r="2.5"/><circle cx="17.5" cy="18.5" r="2.5"/><path d="M2 12h20"/></svg>
+                        <span class="sf-lbl">Vehicle</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        // Update the system time dynamically
+        function updateClock() {
+            const now = new Date();
+            const timeStr = now.toISOString().split('T')[1].slice(0, 12);
+            document.getElementById('clock').textContent = timeStr;
+        }
+        setInterval(updateClock, 50);
+        updateClock();
+    </script>
+</body>
+</html>

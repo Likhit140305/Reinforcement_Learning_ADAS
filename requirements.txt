@@ -9,3 +9,4 @@ PyQt5
 seaborn
 networkx
 pywin32
+tensorflow>=2.12
