@@ -68,8 +68,8 @@ EGO_Y        = H - 140
 CAR_W, CAR_H = 44, 76
 TFC_W, TFC_H = 44, 66
 TRAFFIC_SPD  = 3          # px/frame (relative, towards ego)
-SPAWN_EVERY  = 25         # frames between spawns (denser traffic)
-MAX_TRAFFIC  = 20         # max simultaneous NPC vehicles
+SPAWN_EVERY  = 60         # was 25 — less frequent spawning reduces density
+MAX_TRAFFIC  = 8          # was 20 — fewer simultaneous NPC vehicles
 
 # Q-learning
 ALPHA                    = 0.15
@@ -77,7 +77,7 @@ GAMMA                    = 0.95
 EPS_START                = 1.0
 EPS_MIN                  = 0.05
 EPS_DECAY                = 0.9995
-NUM_TRAIN_EP             = 6000
+NUM_TRAIN_EP             = 20000
 CHECKPOINT_WINDOW        = 1000   # rolling window for collision-rate check
 EARLY_STOP_COLLISION_THR = 0.80   # rollback if collision rate exceeds this
 CHECKPOINT_PATH          = "q_table_best.npy"
@@ -95,11 +95,17 @@ TARGET_SYNC_STEPS  = 200      # steps between target-network syncs
 CNN_WARMUP_STEPS   = 1_000    # random actions before training starts
 CNN_EPS_DECAY      = 0.993    # faster ε-decay for CNN (reach ~0.03 by ep 500)
 CNN_REWARD_SCALE   = 0.01     # scale rewards so loss stays in single digits
-CNN_GRAD_CLIP      = 10.0     # max gradient norm to prevent explosion
+CNN_GRAD_CLIP      = 0.5      # tight clipping — prevents policy collapse
 CNN_FRAME_H        = 84       # input frame height
 CNN_FRAME_W        = 84       # input frame width
 CNN_MODEL_BEST     = "cnn_model_best.pt"
 CNN_MODEL_FINAL    = "cnn_model_final.pt"
+# LR scheduling
+CNN_LR_WARMUP_RATIO = 0.05    # first 5% of optimizer steps = linear warmup
+CNN_LR_MIN_RATIO    = 0.01    # cosine decays to 1% of base LR at end
+# Early stopping / rollback
+CNN_EARLY_STOP_WINDOW = 1_000 # rolling window (episodes) for collision rate
+CNN_EARLY_STOP_THR    = 0.80  # rollback if collision rate exceeds this
 
 # Colours
 BG     = (18,  22,  35)
@@ -340,6 +346,11 @@ class ReplayBuffer:
         nf = self.next_frames[idxs].astype(np.float32) / 255.0
         return f, self.actions[idxs], self.rewards[idxs], nf, self.dones[idxs]
 
+    def clear(self) -> None:
+        """Flush all stored transitions (used at curriculum stage transitions)."""
+        self.idx  = 0
+        self.size = 0
+
     def __len__(self) -> int:
         return self.size
 
@@ -429,6 +440,7 @@ class DQNAgent:
         self.train_steps   : int   = 0
         self.last_q_vals   : np.ndarray = np.zeros(len(ACTIONS), dtype=np.float32)
         self.last_loss     : float = 0.0
+        self.scheduler     = None   # set via set_lr_scheduler()
 
         # Per-episode metrics — mirror QAgent for plot/CSV compatibility
         self.ep_rewards    : list[float] = []
@@ -497,10 +509,22 @@ class DQNAgent:
         _torch.nn.utils.clip_grad_norm_(self.online.parameters(), CNN_GRAD_CLIP)
         self.optimizer.step()
 
+        # Step the LR scheduler (if one has been attached via set_lr_scheduler)
+        if self.scheduler is not None:
+            self.scheduler.step()
+
         loss_val = float(loss.item())
         self.last_loss   = loss_val
         self.train_steps += 1
         return loss_val
+
+    def set_lr_scheduler(self, scheduler) -> None:
+        """Attach a PyTorch LR scheduler; it is stepped after every optimizer update."""
+        self.scheduler = scheduler
+
+    def current_lr(self) -> float:
+        """Return the current learning rate (first param group)."""
+        return float(self.optimizer.param_groups[0]["lr"])
 
     def sync_target(self) -> None:
         """Hard-copy online → target weights."""
@@ -553,8 +577,13 @@ class ADASEnv:
         self.prev_distance = 0.0
         self.ego_spd = random.uniform(40, 60)
         
-        # Pre-spawn 2 to 5 vehicles
-        num_start_vehicles = random.randint(2, 5)
+        # Pre-spawn vehicles — count is stage-gated so Stage 1 stays empty
+        if self.stage == 1:
+            num_start_vehicles = 0                    # no traffic in Stage 1
+        elif self.stage == 2:
+            num_start_vehicles = random.randint(1, 2)  # light traffic in Stage 2
+        else:
+            num_start_vehicles = random.randint(2, 4)  # moderate in Stage 3
         for _ in range(num_start_vehicles):
             self._spawn(initial=True)
         return encode_state_v2(self.ego_spd, self.traffic, self.ego_x, self._get_lane_center(self.distance_travelled), self.target_offset)
@@ -615,16 +644,21 @@ class ADASEnv:
             if random.random() < brake_prob:
                 t["spd"] = max(0.0, t["spd"] - 5.0)
 
-        # Spawn frequency depends on stage
-        spawn_freq = SPAWN_EVERY * 3 if self.stage == 1 else SPAWN_EVERY * 2
+        # Spawn frequency is stage-gated — Stage 1 never spawns new vehicles
+        if self.stage == 1:
+            spawn_freq = 9999              # effectively disabled
+        elif self.stage == 2:
+            spawn_freq = SPAWN_EVERY * 3   # sparse
+        else:
+            spawn_freq = SPAWN_EVERY       # normal density only in Stage 3
         if self.frame_n % spawn_freq == 0 and len(self.traffic) < MAX_TRAFFIC:
             self._spawn()
 
         # Cull off-screen
         self.traffic = [t for t in self.traffic if t["y"] < H + TFC_H + 50]
 
-        # Always spawn one vehicle ahead
-        if len(self.traffic) == 0:
+        # Guarantee at least one lead vehicle — but only from Stage 2 onward
+        if len(self.traffic) == 0 and self.stage >= 2:
             lane_center = self._get_lane_center(self.distance_travelled)
             self.traffic.append({
                 "offset": 0,
@@ -655,7 +689,7 @@ class ADASEnv:
             self.collisions += 1
 
         lane_offset = self.ego_x - lane_center_x
-        success = self.distance_travelled >= 1000.0
+        success = self.distance_travelled >= 800.0    # was 1000 — unreachable from 40 km/h start
 
         # ── TTC ──
         ego_speed_mps   = self.ego_spd / 3.6
@@ -674,18 +708,18 @@ class ADASEnv:
         # 2. Speed reward
         reward += (self.ego_spd / 120.0) * 0.4
 
-        # 3. Progress reward (step-wise delta to avoid explosion)
+        # 3. Progress reward
         progress = self.distance_travelled - getattr(self, "prev_distance", 0.0)
         reward += progress * 1.0
         self.prev_distance = self.distance_travelled
 
         # 4. Lane keeping — penalise drift from TARGET lane only
         lane_keeping_error = abs(self.ego_x - (lane_center_x + self.target_offset))
-        reward -= lane_keeping_error * 0.15
+        reward -= lane_keeping_error * 0.05   # was 0.15 — pixel-space penalty was 200x harsher than collision
 
         # Hard penalty for leaving the lane
         if abs(lane_offset) > LANE_W:
-            reward -= 15.0
+            reward -= 5.0
 
         # 5. TTC safety
         ttc_clamped = min(ttc, 10.0) if np.isfinite(ttc) else 10.0
@@ -695,6 +729,10 @@ class ADASEnv:
             reward -= 2.5
         else:
             reward += 0.3
+
+        # 5a. Proximity warning — pre-collision signal when closing fast
+        if front_dist < 40 and np.isfinite(ttc):
+            reward -= 3.0
 
         # 6. Smart lane-change shaping
         if action in ["change_lane_left", "change_lane_right"]:
@@ -715,9 +753,9 @@ class ADASEnv:
 
         # 9. Terminal rewards / penalties
         if collision:
-            reward -= 500.0
+            reward -= 50.0
         if success:
-            reward += 1000.0
+            reward += 100.0
 
         # ── Done ──
         done = (
@@ -737,7 +775,7 @@ class ADASEnv:
             term_reason = "lane_departure"
 
         # ── Clip ──
-        reward = float(np.clip(reward, -520.0, 1010.0))
+        reward = float(np.clip(reward, -60.0, 110.0))
 
         return encode_state_v2(
             self.ego_spd, self.traffic, self.ego_x, lane_center_x, self.target_offset
@@ -856,18 +894,23 @@ def train_rtos(agent: QAgent, episodes: int = NUM_TRAIN_EP,
     if tracker is None:
         tracker = RTOSMetricsTracker()
     print(f"\n[ADAS-RL-RTOS] Training Q-agent for {episodes} episodes …")
+    _rtos_csv = "train_rtos_log.csv"
+    with open(_rtos_csv, "w", newline="") as _cf:
+        csv.writer(_cf).writerow(["episode", "epsilon", "avg_reward", "success_rate_pct", "stage", "dl_misses"])
     for ep in range(episodes):
-        # Curriculum Learning
         # Curriculum Learning with Epsilon Reset
-        if ep < 2500:
+        if ep < 6000:
+            # Periodic epsilon refresh to escape local optima i   n large RTOS state space
+            if ep > 0 and ep % 1500 == 0:
+                agent.epsilon = max(agent.epsilon, 0.20)
             env.env.set_stage(1)
-        elif ep < 5000:
+        elif ep < 14000:
             if env.env.stage == 1:
-                agent.epsilon = max(agent.epsilon, 0.4) # Reset exploration for Stage 2
+                agent.epsilon = 0.50   # hard reset: force re-exploration with traffic
             env.env.set_stage(2)
         else:
             if env.env.stage == 2:
-                agent.epsilon = max(agent.epsilon, 0.4) # Reset exploration for Stage 3
+                agent.epsilon = max(agent.epsilon, 0.35)  # boost if already decayed
             env.env.set_stage(3)
 
         s = env.reset(agent, greedy=False)
@@ -933,8 +976,151 @@ def train_rtos(agent: QAgent, episodes: int = NUM_TRAIN_EP,
             dl  = sched_m['deadline_misses']
             print(f"  ep {ep+1:>4}/{episodes}  eps={agent.epsilon:.3f}"
                   f"  avg_r={avg:>+8.1f}  SR={sr:3.0f}%  dl_misses={dl}")
+            _stg = 1 if ep < 6000 else (2 if ep < 14000 else 3)
+            with open(_rtos_csv, "a", newline="") as _cf:
+                csv.writer(_cf).writerow([ep+1, round(agent.epsilon,4), round(avg,2), round(sr,1), _stg, dl])
     print("[ADAS-RL-RTOS] Training complete.\n")
     return tracker
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Visual / CNN training (DQN)
+# ─────────────────────────────────────────────────────────────────────────────
+def _init_offscreen_pygame() -> pygame.Surface:
+    if not pygame.get_init():
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        pygame.init()
+    return pygame.Surface((W, H))
+
+def _render_for_cnn(surf: pygame.Surface, env: ADASEnv, collision: bool = False) -> None:
+    draw_road(surf, env)
+    for t in env.traffic:
+        draw_vehicle(surf, t["x"], int(t["y"]), TFC_W, TFC_H, TFC_C)
+    ego_col = RED if collision else EGO_C
+    draw_vehicle(surf, env.ego_x, EGO_Y, CAR_W, CAR_H, ego_col, highlight=True)
+
+def train_cnn(agent: DQNAgent, episodes: int = NUM_TRAIN_EP, model_out: str = CNN_MODEL_BEST) -> None:
+    """Trains the CNN agent using Pygame frames as input."""
+    env = ADASEnv()
+    buffer = ReplayBuffer(capacity=REPLAY_CAPACITY)
+    surf = _init_offscreen_pygame()
+    
+    best_avg_reward = -float('inf')
+    global_steps = 0
+    
+    stage1_end = int(episodes * 0.35)
+    stage2_end = int(episodes * 0.70)
+    
+    print(f"\n[ADAS-RL/CNN] Training CNN DQN for {episodes} episodes...")
+    print(f"Warmup steps: {CNN_WARMUP_STEPS}, Batch size: {BATCH_SIZE}, Replay: {REPLAY_CAPACITY}")
+    
+    for ep in range(episodes):
+        if ep < stage1_end: env.set_stage(1)
+        elif ep < stage2_end: env.set_stage(2)
+        else: env.set_stage(3)
+            
+        _ = env.reset() # Throw away tabular state
+        _render_for_cnn(surf, env)
+        frame = capture_frame(surf)
+        
+        ep_reward = 0.0
+        ep_loss_sum = 0.0
+        ep_loss_n = 0
+        done = False
+        info = {}
+        
+        episode_ttc = []
+        episode_min_ttc = float('inf')
+        episode_lane_offset = []
+        episode_speed = []
+        actions_count = defaultdict(int)
+        step_logs = []
+        
+        while not done:
+            # Action selection: random warmup, then epsilon-greedy
+            if global_steps < CNN_WARMUP_STEPS:
+                action = random.choice(ACTIONS)
+            else:
+                action = agent.act(frame, greedy=False)
+                
+            action_idx = A_IDX[action]
+            
+            # Step environment
+            _, reward, done, info = env.step(action)
+            
+            # Capture next frame
+            _render_for_cnn(surf, env, collision=info.get("collision", False))
+            next_frame = capture_frame(surf)
+            
+            # Store in buffer
+            buffer.push(frame, action_idx, reward, next_frame, done)
+            frame = next_frame
+            
+            ep_reward += reward
+            
+            # Metrics
+            ttc = info.get("ttc", 99.0)
+            episode_ttc.append(min(ttc, 99.0))
+            episode_min_ttc = min(episode_min_ttc, ttc)
+            episode_lane_offset.append(abs(info.get("lane_offset", 0.0)))
+            episode_speed.append(info.get("speed", 0.0))
+            actions_count[action] += 1
+            
+            if ep == episodes - 1:
+                step_logs.append({
+                    "reward": reward,
+                    "ttc": ttc,
+                    "speed": info.get("speed", 0.0),
+                    "lane_offset": info.get("lane_offset", 0.0)
+                })
+            
+            # Train
+            if global_steps >= CNN_WARMUP_STEPS:
+                loss = agent.train_step(buffer)
+                if loss > 0:
+                    ep_loss_sum += loss
+                    ep_loss_n += 1
+                    
+            global_steps += 1
+            
+        # Episode end bookkeeping
+        ep_loss_avg = (ep_loss_sum / ep_loss_n) if ep_loss_n > 0 else 0.0
+        
+        agent.ep_rewards.append(ep_reward)
+        agent.ep_losses.append(ep_loss_avg)
+        agent.ep_collisions.append(env.collisions)
+        agent.ep_success.append(int(info.get('success', False)))
+        agent.ep_distances.append(env.distance_travelled)
+        agent.ep_ttc_avg.append(float(np.mean(episode_ttc)) if episode_ttc else 0.0)
+        agent.ep_ttc_min.append(episode_min_ttc if episode_min_ttc != float('inf') else 0.0)
+        agent.ep_lane_dev.append(float(np.mean(episode_lane_offset)) if episode_lane_offset else 0.0)
+        agent.ep_avg_speed.append(float(np.mean(episode_speed)) if episode_speed else 0.0)
+        agent.action_logs.append(dict(actions_count))
+        if ep == episodes - 1:
+            agent.last_ep_steps = step_logs
+
+        if global_steps >= CNN_WARMUP_STEPS:
+            agent.decay()
+            
+        agent.episode += 1
+
+        # Checkpoint logic
+        if len(agent.ep_rewards) >= 50:
+            current_avg = float(np.mean(agent.ep_rewards[-50:]))
+            if current_avg > best_avg_reward:
+                best_avg_reward = current_avg
+                agent.save(model_out)
+                
+        # Logging
+        if (ep + 1) % 20 == 0:
+            avg = np.mean(agent.ep_rewards[-20:])
+            sr  = np.mean(agent.ep_success[-20:]) * 100
+            cr  = np.mean([1 for c in agent.ep_collisions[-20:] if c > 0]) * 100
+            loss_str = f"{ep_loss_avg:.4f}" if ep_loss_n > 0 else "N/A"
+            print(f"  ep {ep+1:>6}/{episodes}  eps={agent.epsilon:.4f}  "
+                  f"avg_r={avg:>+8.1f}  loss={loss_str}  "
+                  f"SR={sr:3.0f}%  CR={cr:3.0f}%  best={best_avg_reward:>+8.1f}")
+                  
+    print(f"[ADAS-RL/CNN] Training complete. Best model saved to: {model_out}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Headless training (original — kept for backward compatibility)
@@ -969,18 +1155,28 @@ def train(agent: QAgent, episodes: int = NUM_TRAIN_EP) -> None:
     env = ADASEnv()
     best_avg_reward = -float('inf')
     print(f"\n[ADAS-RL] Training Q-agent for {episodes} episodes …")
+    _qtable_csv = "train_qtable_log.csv"
+    with open(_qtable_csv, "w", newline="") as _cf:
+        csv.writer(_cf).writerow(["episode", "epsilon", "avg_reward", "success_rate_pct", "stage", "collision_rate_pct"])
 
     # Curriculum boundaries
     stage1_end = int(episodes * 0.35)
     stage2_end = int(episodes * 0.70)
 
     for ep in range(episodes):
-        # Curriculum learning
+        # Curriculum learning — hard epsilon reset at each stage boundary
+        # so the agent actively re-explores the harder environment
         if ep < stage1_end:
             env.set_stage(1)
         elif ep < stage2_end:
+            if env.stage == 1:          # first ep of Stage 2 transition
+                agent.epsilon = 0.50    # hard reset: force re-exploration with traffic
+                print(f"[ADAS-RL] → Stage 2 (ep {ep+1}): epsilon reset to 0.50")
             env.set_stage(2)
         else:
+            if env.stage == 2:          # first ep of Stage 3 transition
+                agent.epsilon = max(agent.epsilon, 0.35)  # boost if already decayed
+                print(f"[ADAS-RL] → Stage 3 (ep {ep+1}): epsilon reset to {agent.epsilon:.2f}")
             env.set_stage(3)
 
         s    = env.reset()
@@ -1049,7 +1245,208 @@ def train(agent: QAgent, episodes: int = NUM_TRAIN_EP) -> None:
             print(f"  ep {ep+1:>6}/{episodes}  eps={agent.epsilon:.4f}"
                   f"  avg_r={avg:>+8.1f}  SR={sr:3.0f}%  CR={cr:3.0f}%"
                   f"  best={best_avg_reward:>+8.1f}")
+            _stg2 = 1 if ep < stage1_end else (2 if ep < stage2_end else 3)
+            with open(_qtable_csv, "a", newline="") as _cf:
+                csv.writer(_cf).writerow([ep+1, round(agent.epsilon,4), round(avg,2), round(sr,1), _stg2, round(cr,1)])
     print("[ADAS-RL] Training complete.\n")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Comparison plots (call after both training runs to generate PNG charts)
+# ─────────────────────────────────────────────────────────────────────────────
+def _plot_stage_sr(rtos_data, qt_data, out_dir: str = ".") -> None:
+    """Bar chart: final-stage SR for each agent, saved as PNG."""
+    def _tail_sr(data, stage):
+        if not data:
+            return 0.0
+        rows = [r["success_rate_pct"] for r in data if int(r["stage"]) == stage]
+        return float(np.mean(rows[-5:])) if rows else 0.0
+
+    stages = [1, 2, 3]
+    labels = ["Stage 1\n(no traffic)", "Stage 2\n(light traffic)", "Stage 3\n(full traffic)"]
+    rtos_sr = [_tail_sr(rtos_data, s) for s in stages]
+    qt_sr   = [_tail_sr(qt_data,   s) for s in stages]
+
+    x, w = np.arange(3), 0.35
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.bar(x - w/2, rtos_sr, w, label="RTOS Q-Agent",  color="#e74c3c", alpha=0.85)
+    ax.bar(x + w/2, qt_sr,   w, label="Plain Q-Agent", color="#2980b9", alpha=0.85)
+    for i, (rv, qv) in enumerate(zip(rtos_sr, qt_sr)):
+        if rv: ax.text(i - w/2, rv + 1.5, f"{rv:.0f}%", ha="center", fontsize=9)
+        if qv: ax.text(i + w/2, qv + 1.5, f"{qv:.0f}%", ha="center", fontsize=9)
+    ax.set_xticks(x); ax.set_xticklabels(labels)
+    ax.set_ylabel("Final Stage Success Rate (%)"); ax.set_ylim(0, 110)
+    ax.set_title("Final Stage Success Rate: RTOS vs Plain Q-Agent")
+    ax.legend(); plt.tight_layout()
+    path = os.path.join(out_dir, "stage_sr_comparison.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight"); plt.close()
+    print(f"[plot] Saved → {path}")
+
+
+def plot_training_comparison(
+        rtos_csv:   str = "train_rtos_log.csv",
+        qtable_csv: str = "train_qtable_log.csv",
+        out_dir:    str = ".") -> None:
+    """
+    Read CSV logs from train_rtos() / train() and save two PNG charts:
+      • training_comparison.png  — learning curves (avg_reward + SR)
+      • stage_sr_comparison.png  — bar chart of final SR per stage
+    Run after training:  python -c "from adas_rl_gui import plot_training_comparison; plot_training_comparison()"
+    """
+    def _load(path):
+        if not os.path.exists(path):
+            return None
+        rows = []
+        with open(path, newline="") as f:
+            for row in csv.DictReader(f):
+                rows.append({k: float(v) for k, v in row.items()})
+        return rows
+
+    rtos_data = _load(rtos_csv)
+    qt_data   = _load(qtable_csv)
+
+    if not rtos_data and not qt_data:
+        print("[plot] No CSV logs found — run training first.")
+        return
+
+    _SHADE = {1: "#d0e8ff", 2: "#ffe0b0", 3: "#ffd0d0"}
+    _SLBL  = {1: "Stage 1 (no traffic)", 2: "Stage 2 (light traffic)", 3: "Stage 3 (full traffic)"}
+
+    def _shade(ax, data):
+        if not data:
+            return
+        prev_s, prev_ep = int(data[0]["stage"]), data[0]["episode"]
+        added = set()
+        for row in data[1:] + [data[-1]]:
+            s = int(row["stage"])
+            if s != prev_s:
+                lbl = _SLBL[prev_s] if prev_s not in added else "_"
+                ax.axvspan(prev_ep, row["episode"],
+                           color=_SHADE[prev_s], alpha=0.30, label=lbl)
+                added.add(prev_s)
+                prev_s, prev_ep = s, row["episode"]
+
+    fig, axes = plt.subplots(2, 1, figsize=(13, 8), sharex=False)
+    fig.suptitle("ADAS-RL Training Comparison: Q-Table vs RTOS-Constrained Q-Table",
+                 fontsize=13, fontweight="bold")
+
+    for ax, metric, title, ylabel in [
+        (axes[0], "avg_reward",       "Average Reward per Checkpoint",     "Avg Reward"),
+        (axes[1], "success_rate_pct", "Success Rate per Checkpoint",       "Success Rate (%)"),
+    ]:
+        ax.set_title(title); ax.set_ylabel(ylabel)
+        ax.axhline(0, color="gray", linewidth=0.7, linestyle="--")
+        if metric == "success_rate_pct":
+            ax.set_ylim(0, 105)
+
+        if rtos_data:
+            _shade(ax, rtos_data)
+            ax.plot([r["episode"] for r in rtos_data],
+                    [r[metric]   for r in rtos_data],
+                    color="#e74c3c", linewidth=1.8, label="RTOS Q-Agent")
+        if qt_data:
+            _shade(ax, qt_data)
+            ax.plot([r["episode"] for r in qt_data],
+                    [r[metric]   for r in qt_data],
+                    color="#2980b9", linewidth=1.8, label="Plain Q-Agent")
+
+        handles, labels = ax.get_legend_handles_labels()
+        seen: dict = {}
+        for h, l in zip(handles, labels):
+            seen.setdefault(l, h)
+        ax.legend(list(seen.values()), list(seen.keys()), loc="lower right", fontsize=8)
+
+    axes[1].set_xlabel("Episode")
+    plt.tight_layout()
+    path = os.path.join(out_dir, "training_comparison.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight"); plt.close()
+    print(f"[plot] Saved → {path}")
+
+    _plot_stage_sr(rtos_data, qt_data, out_dir)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CNN-specific reward shaping (applied on top of base ADASEnv reward)
+# ─────────────────────────────────────────────────────────────────────────────
+def compute_shaped_reward(base_reward: float, info: dict) -> float:
+    """
+    Extra reward shaping used only by the CNN/DQN training path.
+
+    The base ADASEnv reward is clipped to (−60, 110).  This function
+    adds additional terms so the DQN can distinguish subtle behaviour:
+
+      • Collision      → heavy extra penalty (total ≈ −500 before scaling)
+      • High TTC       → continuous safety bonus
+      • Low TTC        → continuous danger penalty
+      • Lane deviation → proportional to absolute pixel offset
+      • Excess speed   → linear penalty above 80 km/h
+    """
+    r = base_reward
+
+    # 1. Heavy collision penalty — dominates Bellman target
+    if info.get("collision"):
+        r -= 440.0   # base already has −50 → total ≈ −500
+
+    # 2. TTC shaping: high TTC is safe, low is dangerous
+    ttc_raw = info.get("ttc", float('inf'))
+    if np.isfinite(ttc_raw):
+        ttc = min(float(ttc_raw), 10.0)
+        if ttc >= 6.0:
+            r += 1.0           # clear road bonus
+        elif ttc < 2.0:
+            r -= 4.0           # imminent collision danger
+        elif ttc < 3.5:
+            r -= 1.5
+
+    # 3. Lane deviation: penalise absolute pixel offset from lane centre
+    lane_off = abs(info.get("lane_offset", 0.0))
+    r -= lane_off * 0.04       # e.g. 50 px → −2.0 extra per step
+
+    # 4. Speed penalty above 80 km/h
+    speed = float(info.get("speed", 0.0))
+    if speed > 80.0:
+        r -= (speed - 80.0) * 0.15
+
+    return r   # NOT clipped here; CNN_REWARD_SCALE handles normalisation
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CNN early-stop / rollback
+# ─────────────────────────────────────────────────────────────────────────────
+def _cnn_early_stop_check(agent: "DQNAgent", ep: int,
+                           model_ckpt: str,
+                           window: int = CNN_EARLY_STOP_WINDOW,
+                           thr: float   = CNN_EARLY_STOP_THR) -> bool:
+    """
+    Check rolling collision rate over the last `window` episodes.
+    If it exceeds `thr`, roll back to the best saved checkpoint and
+    boost epsilon to force re-exploration.  Returns True on rollback.
+    """
+    if len(agent.ep_collisions) < window:
+        return False
+
+    coll_rate = sum(1 for c in agent.ep_collisions[-window:] if c > 0) / window
+    if coll_rate < thr:
+        return False
+
+    print(f"\n[ADAS-RL/CNN] ⚠  Rollback triggered at ep {ep + 1}: "
+          f"collision rate = {coll_rate:.1%} over last {window} eps.")
+
+    if not os.path.isfile(model_ckpt):
+        print(f"[ADAS-RL/CNN]    No checkpoint found at '{model_ckpt}' — continuing.")
+        return False
+
+    try:
+        state = _torch.load(model_ckpt, map_location=agent.device, weights_only=True)
+        agent.online.load_state_dict(state)
+        agent.sync_target()
+        agent.epsilon = max(agent.epsilon, 0.50)   # force re-exploration
+        print(f"[ADAS-RL/CNN]    Weights restored from '{model_ckpt}'. "
+              f"Epsilon reset to {agent.epsilon:.2f}.")
+    except Exception as exc:
+        print(f"[ADAS-RL/CNN]    Checkpoint load failed: {exc}")
+
+    return True   # caller may log / pause; training continues
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Visual / CNN training (DQN)
@@ -1082,14 +1479,21 @@ def train_cnn(agent: DQNAgent, episodes: int = NUM_TRAIN_EP,
     """
     Train a DQN agent on Pygame-rendered 84x84 RGB frames.
 
-    Mirrors train() for QAgent but operates on pixels and uses a replay
-    buffer + target network. Saves the best-rolling-reward checkpoint to
-    `model_out` (default cnn_model_best.pt) for later use in CARLA.
+    Improvements applied automatically:
+      • Auto-loads best existing checkpoint (model_out) if present,
+        so resuming continues from the strongest weights, not the final
+        (potentially collapsed) ones.
+      • LR warmup (5% of optimizer steps) + cosine decay to 1% of base LR.
+      • Gradient clipping at CNN_GRAD_CLIP = 0.5.
+      • compute_shaped_reward() adds heavy collision penalty, TTC shaping,
+        lane-deviation and speed terms on top of the base env reward.
+      • Early-stop/rollback: if rolling collision rate over
+        CNN_EARLY_STOP_WINDOW episodes exceeds CNN_EARLY_STOP_THR, weights
+        are rolled back and epsilon is boosted for re-exploration.
 
     Curriculum:
-      - Episodes [0, 35%)         → stage 1  (no traffic / straight road)
-      - Episodes [35%, 70%)       → stage 2  (gentle curves)
-      - Episodes [70%, 100%]      → stage 3  (sharper curves + braking traffic)
+      - Episodes [0, 50%)   → stage 1  (no traffic / straight road)
+      - Episodes [50%, 100%] → stage 2  (curves + braking traffic)
     """
     env    = ADASEnv()
     buffer = ReplayBuffer(capacity=REPLAY_CAPACITY)
@@ -1098,20 +1502,53 @@ def train_cnn(agent: DQNAgent, episodes: int = NUM_TRAIN_EP,
     best_avg_reward = -float('inf')
     global_steps    = 0
 
+    # ── (1) Auto-load best checkpoint if it exists ────────────────────
+    if os.path.isfile(model_out):
+        try:
+            state = _torch.load(model_out, map_location=agent.device,
+                                weights_only=True)
+            agent.online.load_state_dict(state)
+            agent.sync_target()
+            print(f"[ADAS-RL/CNN] Resumed from best checkpoint: '{model_out}'")
+        except Exception as exc:
+            print(f"[ADAS-RL/CNN] Could not load checkpoint '{model_out}': {exc}")
+
+    # ── (2) LR scheduler: warmup → cosine decay ───────────────────────
+    # Estimate total optimizer steps (episodes × avg steps per episode / 2)
+    _est_total = max(1, episodes * MAX_STEPS // 2)
+    _warmup_n  = max(1, int(_est_total * CNN_LR_WARMUP_RATIO))
+
+    def _lr_lambda(step: int) -> float:
+        if step < _warmup_n:
+            return float(step + 1) / _warmup_n          # linear warm-up
+        progress = float(step - _warmup_n) / max(1, _est_total - _warmup_n)
+        cosine   = 0.5 * (1.0 + np.cos(np.pi * progress))  # cosine decay
+        return max(CNN_LR_MIN_RATIO, cosine)
+
+    scheduler = _torch.optim.lr_scheduler.LambdaLR(agent.optimizer, _lr_lambda)
+    agent.set_lr_scheduler(scheduler)
+
     stage1_end = int(episodes * 0.50)
-    stage2_end = episodes  # only 2 stages for CNN
 
     print(f"\n[ADAS-RL/CNN] Training DQN for {episodes} episodes "
           f"(warmup={warmup_steps} random steps, batch={BATCH_SIZE}, "
           f"buffer={REPLAY_CAPACITY}) …")
+    print(f"              grad_clip={CNN_GRAD_CLIP}  lr_warmup={_warmup_n} steps  "
+          f"early_stop_thr={CNN_EARLY_STOP_THR:.0%}/{CNN_EARLY_STOP_WINDOW} eps")
 
     for ep in range(episodes):
         # ── Curriculum stage selection ───────────────────────────────────
         if ep < stage1_end:
             env.set_stage(1)
         else:
-            if env.stage == 1:
-                agent.epsilon = max(agent.epsilon, 0.3)  # Re-explore on stage up
+            if env.stage == 1:   # first time entering Stage 2
+                agent.epsilon = 0.60   # hard reset — full re-exploration
+                buffer.clear()         # flush Stage-1 data, start fresh
+                # restart LR from 50% of base so network can relearn
+                for g in agent.optimizer.param_groups:
+                    g['lr'] = g.get('initial_lr', 1e-4) * 0.50
+                agent._stage2_entry_ep = ep  # remember entry ep for early-stop suppression
+                print(f"[ADAS-RL/CNN] Stage 2 entry at ep {ep}: eps reset to 0.60, buffer cleared, LR reset.")
             env.set_stage(2)
 
         env.reset()
@@ -1134,7 +1571,11 @@ def train_cnn(agent: DQNAgent, episodes: int = NUM_TRAIN_EP,
                 action = agent.act(frame, greedy=False)
             action_idx = A_IDX[action]
 
-            _, reward, done, info = env.step(action)
+            _, base_reward, done, info = env.step(action)
+
+            # ── (3) Shaped reward ──────────────────────────────────────
+            reward = compute_shaped_reward(base_reward, info)
+
             _render_for_cnn(surf, env, collision=info.get("collision", False))
             next_frame = capture_frame(surf)
 
@@ -1155,13 +1596,13 @@ def train_cnn(agent: DQNAgent, episodes: int = NUM_TRAIN_EP,
                     "lane_offset": info.get("lane_offset", 0.0),
                 })
 
-            # ── Learn (only after the buffer has enough samples) ─────────
+            # ── Learn (only after buffer has enough samples) ─────────
             if global_steps >= warmup_steps and len(buffer) >= BATCH_SIZE:
                 loss = agent.train_step(buffer.sample(BATCH_SIZE))
                 ep_loss_sum += loss
                 ep_loss_n   += 1
 
-            # ── Sync target network periodically ─────────────────────────
+            # ── Sync target network periodically ─────────────────────
             if global_steps > 0 and global_steps % TARGET_SYNC_STEPS == 0:
                 agent.sync_target()
 
@@ -1195,11 +1636,18 @@ def train_cnn(agent: DQNAgent, episodes: int = NUM_TRAIN_EP,
                 best_avg_reward = current_avg
                 agent.save(model_out)
 
+        # ── (4) Early-stop / rollback check ─────────────────────────────
+        # Suppress rollback for 300 eps after Stage 2 entry to allow adaptation
+        _stage2_grace = getattr(agent, '_stage2_entry_ep', -1)
+        if _stage2_grace < 0 or (ep - _stage2_grace) > 300:
+            _cnn_early_stop_check(agent, ep, model_ckpt=model_out)
+
         if (ep + 1) % 40 == 0:
             avg = np.mean(agent.ep_rewards[-40:])
             sr  = np.mean(agent.ep_success[-40:]) * 100
             cr  = np.mean([1 for c in agent.ep_collisions[-40:] if c > 0]) * 100
             print(f"  ep {ep+1:>5}/{episodes}  eps={agent.epsilon:.3f}"
+                  f"  lr={agent.current_lr():.2e}"
                   f"  avg_r={avg:>+8.1f}  loss={ep_loss_avg:.4f}"
                   f"  buf={len(buffer):>5}  SR={sr:3.0f}%  CR={cr:3.0f}%"
                   f"  best={best_avg_reward:>+8.1f}")
@@ -1666,7 +2114,9 @@ def run_gui_qtable(agent: QAgent) -> None:
     rtos_snap: Optional[dict] = None
     min_ttc = float('inf')
 
-    greedy = True
+    greedy     = True
+    gui_stage  = 1          # press 1/2/3 during EVAL to switch traffic stage
+    rtos_env.env.set_stage(gui_stage)
     state  = rtos_env.reset(agent, greedy=greedy)
 
     running = True
@@ -1689,12 +2139,26 @@ def run_gui_qtable(agent: QAgent) -> None:
                     mode = "EVAL"; greedy = True
                     state = rtos_env.reset(agent, greedy=True)
                     ep += 1; step = 0; ep_r = 0.0; info_dict = {}; min_ttc = float('inf')
+                elif k == pygame.K_1:
+                    gui_stage = 1; rtos_env.env.set_stage(1)
+                    state = rtos_env.reset(agent, greedy=greedy)
+                    ep += 1; step = 0; ep_r = 0.0; info_dict = {}; min_ttc = float('inf')
+                elif k == pygame.K_2:
+                    gui_stage = 2; rtos_env.env.set_stage(2)
+                    state = rtos_env.reset(agent, greedy=greedy)
+                    ep += 1; step = 0; ep_r = 0.0; info_dict = {}; min_ttc = float('inf')
+                elif k == pygame.K_3:
+                    gui_stage = 3; rtos_env.env.set_stage(3)
+                    state = rtos_env.reset(agent, greedy=greedy)
+                    ep += 1; step = 0; ep_r = 0.0; info_dict = {}; min_ttc = float('inf')
 
-        # Curriculum Learning
+        # Stage control — manual in EVAL (keys 1/2/3), curriculum in TRAIN
         if mode == "TRAIN":
             if ep < 150: rtos_env.env.set_stage(1)
             elif ep < 350: rtos_env.env.set_stage(2)
             else: rtos_env.env.set_stage(3)
+        else:
+            rtos_env.env.set_stage(gui_stage)
 
         # RTOS step — scheduler fires tasks, ControlTask applies action
         s2, last_act, r, done, info = rtos_env.rtos_step(agent, dt_ms=20.0)
@@ -1743,6 +2207,14 @@ def run_gui_qtable(agent: QAgent) -> None:
                         agent.q_vals(state[:5] if len(state) > 5 else state),
                         info_dict, inner)
         draw_right_panel(surf, font, bfont, agent, rtos_snap)
+
+        # Stage indicator overlay
+        _stage_labels = {1: "Stage 1: No Traffic", 2: "Stage 2: Light Traffic", 3: "Stage 3: Full Traffic"}
+        _stage_colors = {1: (80, 160, 255), 2: (255, 180, 50), 3: (255, 80, 80)}
+        _stg_surf = bfont.render(
+            f"[{_stage_labels[rtos_env.env.stage]}]  Press 1/2/3 to switch",
+            True, _stage_colors[rtos_env.env.stage])
+        surf.blit(_stg_surf, (ROAD_X0, 8))
 
         pygame.display.flip()
 
@@ -1905,6 +2377,83 @@ def run_gui_cnn(agent: "DQNAgent") -> None:
     pygame.quit()
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Post-training evaluation pipeline  (RL vs Random vs Rule-based)
+# ─────────────────────────────────────────────────────────────────────────────
+def eval_rtos(agent: QAgent, episodes: int = 50,
+              stage: int = 3, out_dir: str = "rl_evaluation_plots") -> None:
+    """
+    Run `episodes` greedy evaluation episodes for three policies:
+      • RL     — trained Q-agent, greedy (epsilon=0)
+      • Random — uniform random action selection
+      • Rule   — simple rule: maintain speed unless TTC < 3s → brake
+    Saves comparison plots and a markdown table via evaluation.py.
+    Usage:  python adas_rl_gui.py --load-q q_table.npy --eval-only --eval-episodes 50
+    """
+    try:
+        from evaluation import evaluate_agent, generate_evaluation_plots, generate_comparison_table
+    except ImportError:
+        print("[eval_rtos] evaluation.py not found — skipping comparison pipeline.")
+        return
+
+    env_store: dict = {}  # closure-friendly env reference
+
+    def _run_episode(policy: str, max_steps: int = 800) -> dict:
+        env = RTOSADASEnv()
+        env.env.set_stage(stage)
+        saved_eps = agent.epsilon
+
+        if policy == "RL":
+            agent.epsilon = 0.0   # greedy
+            s = env.reset(agent, greedy=True)
+        else:
+            s = env.reset(agent, greedy=True)
+
+        tot, collisions, ttc_viols, dist = 0.0, 0, 0, 0.0
+        done = False
+        steps = 0
+        info = {}
+
+        while not done and steps < max_steps:
+            if policy == "RL":
+                _, action, r, done, info = env.rtos_step(agent, dt_ms=20.0)
+            elif policy == "Random":
+                action = random.choice(ACTIONS)
+                _, r, done, info = env.env.step(action)
+            else:  # Rule-based
+                ttc = env.env.last_info.get("ttc", 99.0) if hasattr(env.env, "last_info") else 99.0
+                action = "brake" if ttc < 3.0 else "maintain_speed"
+                _, r, done, info = env.env.step(action)
+            tot += r
+            steps += 1
+            if info.get("collision"):
+                collisions += 1
+            if info.get("ttc", 99.0) < 2.0:
+                ttc_viols += 1
+
+        agent.epsilon = saved_eps
+        dist = env.distance_travelled
+        return {"reward": tot, "collisions": collisions,
+                "ttc_violations": ttc_viols, "distance": dist,
+                "episode_length": steps}
+
+    results_all = {}
+    metrics_all = {}
+    for policy in ("RL", "Random", "Rule-based"):
+        res, hist = evaluate_agent(
+            lambda p=policy, ms=800: _run_episode(p, ms),
+            agent_type=policy, episodes=episodes)
+        results_all[policy] = res
+        metrics_all[policy] = hist
+        generate_evaluation_plots(hist, agent_type=policy, output_dir=out_dir)
+
+    md = generate_comparison_table(results_all)
+    md_path = os.path.join(out_dir, "comparison_table.md")
+    with open(md_path, "w") as f:
+        f.write(f"# ADAS-RL Evaluation — Stage {stage}\n\n{md}\n")
+    print(f"[eval_rtos] Comparison table saved → {md_path}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 def main():
@@ -1931,6 +2480,10 @@ def main():
     p.add_argument("--model-in", type=str, default=None, metavar="PATH",
                    help="Load existing CNN weights to resume training or for "
                         "interactive eval (--agent cnn).")
+    p.add_argument("--eval-only", action="store_true",
+                   help="Skip training; run evaluation pipeline (RL vs baselines) and save plots.")
+    p.add_argument("--eval-episodes", type=int, default=50,
+                   help="Episodes per agent in evaluation pipeline (default: 50)")
     args = p.parse_args()
 
     # ────────────────────────────────────────────────────────────────────
@@ -1946,6 +2499,18 @@ def main():
             except FileNotFoundError:
                 print(f"[ADAS-RL] WARNING: Q-table not found at '{args.load_q}', training fresh.")
 
+        if args.eval_only:
+            if not args.load_q:
+                print("[ADAS-RL] --eval-only requires --load-q <path>. Exiting.")
+                return
+            print(f"[ADAS-RL] Running evaluation pipeline ({args.eval_episodes} eps × 3 policies) …")
+            for stg in (1, 2, 3):
+                print(f"\n  ── Stage {stg} ──")
+                eval_rtos(agent, episodes=args.eval_episodes, stage=stg,
+                          out_dir=f"rl_evaluation_plots/stage{stg}")
+            print("[ADAS-RL] Evaluation complete. Plots saved to rl_evaluation_plots/")
+            return
+
         if not args.eval and not args.load_q:
             if args.no_rtos:
                 train(agent, args.episodes)
@@ -1959,6 +2524,7 @@ def main():
             tracker.plot_combined()
             tracker.export_csv()
             print("\n[RTOS] Summary:", tracker.get_summary())
+            plot_training_comparison()  # generates training_comparison.png + stage_sr_comparison.png
 
         if not args.no_gui:
             print("Opening pygame window …  T=train  E=eval  Q=quit")
