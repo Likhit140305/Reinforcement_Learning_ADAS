@@ -29,6 +29,7 @@ import time
 import random
 import threading
 import logging
+from collections import deque
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -94,13 +95,13 @@ _VALID_ACTIONS = {
 
 # Target speed (km/h) for each longitudinal action
 _SPEED_TARGETS = {
-    "maintain_speed":    40.0,
-    "reduce_speed":      20.0,
+    "maintain_speed":    30.0,
+    "reduce_speed":      15.0,
     "emergency_brake":    0.0,
-    "change_lane_left":  35.0,
-    "change_lane_right": 35.0,
-    "turn_left":         20.0,   # slow down for turns
-    "turn_right":        20.0,
+    "change_lane_left":  25.0,
+    "change_lane_right": 25.0,
+    "turn_left":         15.0,   # slow down for turns
+    "turn_right":        15.0,
 }
 
 
@@ -111,7 +112,7 @@ _SPEED_TARGETS = {
 class _PIDLateralController:
     """PID controller that computes steering to follow a target waypoint."""
 
-    def __init__(self, Kp=1.2, Ki=0.0, Kd=0.3, dt=0.05):
+    def __init__(self, Kp=0.8, Ki=0.02, Kd=0.2, dt=0.05):
         self.Kp = Kp
         self.Ki = Ki
         self.Kd = Kd
@@ -194,8 +195,11 @@ class CarlaEnvironment:
         self._ego_bp_name      = config.get("ego_vehicle_bp", "vehicle.tesla.model3")
 
         # Speed limits
-        self._max_speed_kmh   = config.get("max_speed_kmh", 50.0)
-        self._target_speed_kmh = 40.0  # current target, modified by RL action
+        self._max_speed_kmh   = config.get("max_speed_kmh", 40.0)
+        self._target_speed_kmh = 30.0  # current target, modified by RL action
+
+        # Traffic density (configurable, used in reset)
+        self._traffic_count = config.get("traffic_count", 15)
 
         # Internal state — populated in reset()
         self._client       = None
@@ -232,15 +236,37 @@ class CarlaEnvironment:
         )
 
         # Traffic rule state
-        self._stopped_for_red = False
-        self._red_light_count = 0          # how many reds obeyed
-        self._off_road_count  = 0          # ticks spent off-road
-        self._is_off_road     = False
+        self._stopped_for_red      = False
+        self._running_red_light    = False  # True when moving through red
+        self._red_light_violations = 0     # cumulative red-light runs
+        self._red_light_count      = 0     # how many reds obeyed (stops)
+        self._off_road_count       = 0     # ticks spent off-road
+        self._is_off_road          = False
+        self._lane_deviation       = 0.0   # lateral metres from road centre
 
-        # Smoothed control state
-        self._last_throttle = 0.0
-        self._last_steer    = 0.0
-        self._last_brake    = 0.0
+        # Control smoothing (EMA filters — prevent jerky actuator changes)
+        self._last_throttle  = 0.0
+        self._last_steer     = 0.0
+        self._last_brake     = 0.0
+        self._smooth_alpha   = config.get("control_smooth_alpha", 0.6)
+        # alpha=0.6 → new = 0.6*desired + 0.4*previous (smoothed)
+
+        # Action repeat — hold the same RL decision for N simulator ticks
+        self._action_repeat  = config.get("action_repeat", 4)
+
+        # Temporal state for observation features
+        self._prev_yaw        = 0.0    # degrees
+        self._yaw_rate        = 0.0    # deg/s (smoothed)
+        self._prev_speed_kmh  = 0.0
+        self._acceleration    = 0.0    # m/s² (positive=accel, negative=decel)
+        self._heading_error   = 0.0    # ego heading vs road direction (deg)
+        self._lane_center_off = 0.0    # signed lateral offset from lane centre (m)
+        self._dist_to_stop    = 50.0   # estimated distance to next stop line (m)
+        self._tl_state_code   = 0.0    # 0=none, 0.33=green, 0.67=yellow, 1.0=red
+
+        # Oscillation / stability tracking
+        self._steer_history        = deque(maxlen=20)  # recent raw steers
+        self._steer_sign_changes   = 0  # sign flips in recent history (oscillation)
 
         # Performance counters
         self._tick_count    = 0
@@ -330,14 +356,35 @@ class CarlaEnvironment:
         self._destroy_actors()
         self._latest_frame = None
         self._last_throttle = self._last_steer = self._last_brake = 0.0
-        self._collision_count = 0
-        self._total_distance = 0.0
-        self._last_transform = None
-        self._stopped_for_red = False
-        self._is_off_road = False
-        self._lane_change_cooldown = 0
-        self._turn_preference = None
-        self._target_speed_kmh = 40.0
+        self._collision_count       = 0
+        self._collision_detected    = False
+        self._total_distance        = 0.0
+        self._last_transform        = None
+        self._stopped_for_red       = False
+        self._running_red_light     = False
+        self._red_light_violations  = 0
+        self._is_off_road           = False
+        self._off_road_count        = 0
+        self._red_light_count       = 0
+        self._lane_deviation        = 0.0
+        self._lane_change_cooldown  = 0
+        self._turn_preference       = None
+        self._target_speed_kmh      = 30.0
+
+        # Reset temporal / smoothing state
+        self._last_throttle    = 0.0
+        self._last_steer       = 0.0
+        self._last_brake       = 0.0
+        self._prev_yaw         = 0.0
+        self._yaw_rate         = 0.0
+        self._prev_speed_kmh   = 0.0
+        self._acceleration     = 0.0
+        self._heading_error    = 0.0
+        self._lane_center_off  = 0.0
+        self._dist_to_stop     = 50.0
+        self._tl_state_code    = 0.0
+        self._steer_history.clear()
+        self._steer_sign_changes = 0
 
         # Reset PID
         self._lateral_pid.reset()
@@ -347,8 +394,7 @@ class CarlaEnvironment:
         self._set_spectator()
         self._attach_rgb_camera()
         self._attach_collision_sensor()
-        self._spawn_vehicle_ahead()
-        self._spawn_traffic(num_vehicles=40)
+        self._spawn_traffic(num_vehicles=self._traffic_count)
 
         # Tick a few times so the camera buffer fills
         for _ in range(10):
@@ -450,14 +496,10 @@ class CarlaEnvironment:
     def _pick_junction_waypoint(self, current_wp, candidates: list):
         """
         At a junction with multiple candidate waypoints, pick one based on
-        self._turn_preference ('left', 'right', or None for random).
-        Uses the relative yaw angle to classify each candidate as left/right/straight.
+        self._turn_preference ('left', 'right', or None).
+        DEFAULT behaviour (no preference): pick the STRAIGHTEST option.
+        Uses the relative yaw angle to classify each candidate.
         """
-        if self._turn_preference is None or len(candidates) == 1:
-            choice = random.choice(candidates)
-            return choice
-
-        # Compute the yaw difference between each candidate and current heading
         current_yaw = current_wp.transform.rotation.yaw
         scored = []
         for wp in candidates:
@@ -470,18 +512,55 @@ class CarlaEnvironment:
             # Most negative yaw difference = leftmost turn
             scored.sort(key=lambda x: x[0])
             choice = scored[0][1]
+            used_pref = "left"
+            self._turn_preference = None
+            logger.info("Junction turn executed: preference was %s", used_pref)
         elif self._turn_preference == "right":
             # Most positive yaw difference = rightmost turn
             scored.sort(key=lambda x: x[0], reverse=True)
             choice = scored[0][1]
+            used_pref = "right"
+            self._turn_preference = None
+            logger.info("Junction turn executed: preference was %s", used_pref)
         else:
-            choice = random.choice(candidates)
+            # DEFAULT: pick the straightest option (smallest absolute yaw diff)
+            scored.sort(key=lambda x: abs(x[0]))
+            choice = scored[0][1]
+            logger.debug("Junction: chose straightest branch (yaw diff=%.1f°)",
+                         scored[0][0])
 
-        # Clear preference after using it (one-shot)
-        used_pref = self._turn_preference
-        self._turn_preference = None
-        logger.info("Junction turn executed: preference was %s", used_pref)
         return choice
+
+    def _is_junction_ahead(self, look_ahead_m: float = 20.0) -> bool:
+        """
+        Check whether any waypoint in the buffer within look_ahead_m is at a junction.
+        """
+        if self._ego is None or not self._waypoint_buffer:
+            return False
+        ego_loc = self._ego.get_transform().location
+        for wp in self._waypoint_buffer:
+            wp_loc = wp.transform.location
+            dist = math.sqrt(
+                (ego_loc.x - wp_loc.x) ** 2 + (ego_loc.y - wp_loc.y) ** 2
+            )
+            if dist > look_ahead_m:
+                break
+            if wp.is_junction:
+                return True
+        return False
+
+    def _is_dead_end_ahead(self) -> bool:
+        """
+        Check if the road ahead is a dead-end (no forward waypoints)
+        or leads only to non-driving lanes (sidewalk).
+        """
+        if not self._waypoint_buffer:
+            return True
+        last_wp = self._waypoint_buffer[-1]
+        next_wps = last_wp.next(self._waypoint_spacing)
+        if not next_wps:
+            return True
+        return False
 
     def _advance_waypoint_buffer(self):
         """
@@ -518,10 +597,12 @@ class CarlaEnvironment:
                 (ego_loc.x - nearest_wp.transform.location.x) ** 2 +
                 (ego_loc.y - nearest_wp.transform.location.y) ** 2
             )
+            self._lane_deviation = d
             self._is_off_road = d > 2.5  # more than 2.5m from road centre
             if self._is_off_road:
                 self._off_road_count += 1
         else:
+            self._lane_deviation = 99.0
             self._is_off_road = True
             self._off_road_count += 1
 
@@ -591,20 +672,32 @@ class CarlaEnvironment:
             traffic_light = self._ego.get_traffic_light()
             if traffic_light is not None:
                 state = traffic_light.get_state()
-                if state == carla.TrafficLightState.Red:
-                    if not self._stopped_for_red:
-                        self._red_light_count += 1
-                        self._stopped_for_red = True
-                        logger.debug("Stopping at RED light")
-                    return True
-                elif state == carla.TrafficLightState.Yellow:
-                    # Stop for yellow if close (conservative driving)
+                must_stop = state in (
+                    carla.TrafficLightState.Red,
+                    carla.TrafficLightState.Yellow,
+                )
+                if must_stop:
+                    current_speed = self.get_vehicle_speed_kmh()
+                    # Detect red-light running: light is red but car is moving
+                    if current_speed > 3.0:
+                        if not self._running_red_light:
+                            self._red_light_violations += 1
+                            self._running_red_light = True
+                            logger.warning("RED LIGHT VIOLATION — speed=%.1f km/h",
+                                           current_speed)
+                    else:
+                        self._running_red_light = False
+                        if not self._stopped_for_red:
+                            self._red_light_count += 1
+                            self._stopped_for_red = True
                     return True
                 else:
                     self._stopped_for_red = False
+                    self._running_red_light = False
                     return False
             else:
                 self._stopped_for_red = False
+                self._running_red_light = False
                 return False
         except Exception:
             return False
@@ -720,21 +813,21 @@ class CarlaEnvironment:
         carla = _import_carla()
         transform = carla.Transform(carla.Location(x=0, z=0))
 
-        self.collision_sensor = self._world.spawn_actor(
+        self._collision_sensor = self._world.spawn_actor(
             collision_bp,
             transform,
             attach_to=self._ego
         )
 
-        self.collision_detected = False
+        self._collision_detected = False
 
         def on_collision(event):
-            self.collision_detected = True
+            self._collision_detected = True
             self._collision_count += 1
-            print("[CARLA] Collision detected")
+            logger.info("Collision detected with %s", event.other_actor.type_id)
 
-        self.collision_sensor.listen(on_collision)
-        print("[CARLA] Collision sensor attached")
+        self._collision_sensor.listen(on_collision)
+        logger.info("Collision sensor attached")
 
     # ------------------------------------------------------------------
     # Camera callback (runs in CARLA's sensor thread)
@@ -838,16 +931,20 @@ class CarlaEnvironment:
             action = "maintain_speed"
 
         # --- Handle turns at junctions ---
-        # Sets a preference that _refill_waypoint_buffer will use at the next junction
-        if action == "turn_left":
-            self._turn_preference = "left"
-            # Rebuild upcoming waypoints to pick the left branch
-            self._waypoint_buffer = []
-            self._refill_waypoint_buffer()
-        elif action == "turn_right":
-            self._turn_preference = "right"
-            self._waypoint_buffer = []
-            self._refill_waypoint_buffer()
+        # Only executed if a junction or dead-end is actually ahead;
+        # otherwise the turn is ignored and the car keeps going straight.
+        if action in ("turn_left", "turn_right"):
+            junction_nearby = self._is_junction_ahead(25.0)
+            dead_end        = self._is_dead_end_ahead()
+            if junction_nearby or dead_end:
+                self._turn_preference = "left" if action == "turn_left" else "right"
+                self._waypoint_buffer = []
+                self._refill_waypoint_buffer()
+                logger.info("Turn %s accepted (junction=%s, dead_end=%s)",
+                            action, junction_nearby, dead_end)
+            else:
+                logger.debug("Turn %s ignored — no junction or dead-end ahead", action)
+            action = "maintain_speed"  # speed target after setting turn pref
 
         # Decrement lane change cooldown
         if self._lane_change_cooldown > 0:
@@ -865,43 +962,58 @@ class CarlaEnvironment:
         if must_stop or action == "emergency_brake":
             target_speed = 0.0
 
-        # --- Longitudinal control (simple P-controller for throttle/brake) ---
+        # --- Longitudinal control: smooth P-controller ---
         current_speed = self.get_vehicle_speed_kmh()
-        speed_error = target_speed - current_speed  # positive = too slow
+        speed_error   = target_speed - current_speed  # positive = too slow
 
         if target_speed <= 0.0:
-            # Full stop
-            throttle = 0.0
-            brake = 1.0
+            desired_throttle = 0.0
+            desired_brake    = 1.0
         elif speed_error > 5.0:
-            # Need to accelerate significantly
-            throttle = min(0.8, speed_error / 30.0 + 0.4)
-            brake = 0.0
+            # Accelerate — proportional, capped for smoothness
+            desired_throttle = float(np.clip(speed_error / 40.0 + 0.3, 0.0, 0.7))
+            desired_brake    = 0.0
         elif speed_error > 0.0:
-            # Gentle acceleration
-            throttle = min(0.5, speed_error / 20.0 + 0.2)
-            brake = 0.0
+            desired_throttle = float(np.clip(speed_error / 30.0 + 0.15, 0.0, 0.5))
+            desired_brake    = 0.0
         elif speed_error > -5.0:
-            # Slight overspeed — coast
-            throttle = 0.1
-            brake = 0.0
+            # Slight overspeed — coast gently
+            desired_throttle = 0.05
+            desired_brake    = 0.0
         else:
-            # Significantly over target — brake
-            throttle = 0.0
-            brake = min(0.8, abs(speed_error) / 30.0)
+            # Overspeed — gentle braking (never harsh unless emergency)
+            desired_throttle = 0.0
+            desired_brake    = float(np.clip(abs(speed_error) / 40.0, 0.0, 0.6))
 
-        # --- Lateral control (PID steering toward next waypoint) ---
+        # --- Lateral control: PID toward next waypoint ---
         target_wp = self._get_target_waypoint()
         if target_wp is not None:
             ego_tf = self._ego.get_transform()
-            steer = self._lateral_pid.run_step(ego_tf, target_wp.transform)
+            raw_steer = self._lateral_pid.run_step(ego_tf, target_wp.transform)
         else:
-            steer = 0.0
+            raw_steer = 0.0
 
-        # Clamp values
-        throttle = float(np.clip(throttle, 0.0, 1.0))
-        steer    = float(np.clip(steer,   -1.0, 1.0))
-        brake    = float(np.clip(brake,    0.0, 1.0))
+        # Steer capping: tanh keeps it smooth + limits peak magnitude
+        # Max steer = 0.45 (covers tight urban turns, prevents overcorrection)
+        desired_steer = float(math.tanh(raw_steer * 2.5) * 0.45)
+
+        # --- EMA smoothing: new = alpha * desired + (1-alpha) * previous ---
+        # Prevents abrupt flips in steering/throttle/brake
+        alpha = self._smooth_alpha
+        steer    = alpha * desired_steer    + (1.0 - alpha) * self._last_steer
+        throttle = alpha * desired_throttle + (1.0 - alpha) * self._last_throttle
+        brake    = alpha * desired_brake    + (1.0 - alpha) * self._last_brake
+
+        # Final clamp
+        steer    = float(np.clip(steer,    -0.6, 0.6))
+        throttle = float(np.clip(throttle,  0.0, 1.0))
+        brake    = float(np.clip(brake,     0.0, 1.0))
+
+        # Throttle-brake mutual exclusion
+        if brake > 0.05:
+            throttle = 0.0
+        if throttle > 0.05:
+            brake = 0.0
 
         # Apply to CARLA
         ctrl = carla.VehicleControl(
@@ -914,10 +1026,13 @@ class CarlaEnvironment:
         )
         self._ego.apply_control(ctrl)
 
-        # Store for diagnostics
+        # Store smoothed state
         self._last_throttle = throttle
         self._last_steer    = steer
         self._last_brake    = brake
+
+        # Track steering for oscillation detection
+        self._steer_history.append(steer)
 
     # ------------------------------------------------------------------
     # World tick
@@ -938,14 +1053,62 @@ class CarlaEnvironment:
         # Advance waypoint buffer (pop passed waypoints, refill, detect off-road)
         self._advance_waypoint_buffer()
 
-        # Calculate distance travelled
+        # Calculate distance travelled + temporal features
         curr_transform = self.get_vehicle_transform()
-        if curr_transform is not None and self._last_transform is not None:
-            dx = curr_transform.location.x - self._last_transform.location.x
-            dy = curr_transform.location.y - self._last_transform.location.y
-            self._total_distance += (dx**2 + dy**2)**0.5
-        self._last_transform = curr_transform
+        if curr_transform is not None:
+            dx = 0.0
+            dy = 0.0
+            if self._last_transform is not None:
+                dx = curr_transform.location.x - self._last_transform.location.x
+                dy = curr_transform.location.y - self._last_transform.location.y
+                self._total_distance += (dx**2 + dy**2)**0.5
 
+            # Yaw rate (smoothed): deg/s
+            curr_yaw = curr_transform.rotation.yaw
+            raw_yaw_rate = ((curr_yaw - self._prev_yaw + 180) % 360 - 180) / self._fixed_delta
+            self._yaw_rate  = 0.7 * self._yaw_rate + 0.3 * raw_yaw_rate  # EMA
+            self._prev_yaw  = curr_yaw
+
+            # Acceleration (smoothed): km/h/s → convert to m/s²
+            curr_speed = self.get_vehicle_speed_kmh()
+            raw_acc    = (curr_speed - self._prev_speed_kmh) / self._fixed_delta / 3.6
+            self._acceleration  = 0.7 * self._acceleration + 0.3 * raw_acc
+            self._prev_speed_kmh = curr_speed
+
+            # Heading error vs road direction (using current waypoint)
+            if self._current_waypoint is not None:
+                road_yaw  = self._current_waypoint.transform.rotation.yaw
+                raw_error = ((curr_yaw - road_yaw + 180) % 360 - 180)
+                self._heading_error = raw_error  # degrees [-180, 180]
+
+            # Lane centre offset (signed: + = right of centre, - = left)
+            # Use lane_deviation with sign from cross product
+            if self._current_waypoint is not None:
+                wp_loc  = self._current_waypoint.transform.location
+                wp_yaw  = math.radians(self._current_waypoint.transform.rotation.yaw)
+                ego_loc = curr_transform.location
+                # Vector from waypoint to ego
+                ex = ego_loc.x - wp_loc.x
+                ey = ego_loc.y - wp_loc.y
+                # Road right vector (perpendicular to road forward)
+                road_rx = math.sin(wp_yaw)
+                road_ry = -math.cos(wp_yaw)
+                # Signed lateral offset
+                self._lane_center_off = ex * road_rx + ey * road_ry
+            else:
+                self._lane_center_off = self._lane_deviation
+
+        # Oscillation: count sign changes in steer history
+        if len(self._steer_history) >= 4:
+            signs = [1 if s > 0.02 else (-1 if s < -0.02 else 0)
+                     for s in self._steer_history]
+            changes = sum(
+                1 for i in range(1, len(signs))
+                if signs[i] != 0 and signs[i-1] != 0 and signs[i] != signs[i-1]
+            )
+            self._steer_sign_changes = changes
+
+        self._last_transform = curr_transform
         self._tick_count += 1
         return self._tick_count
 
@@ -1044,22 +1207,92 @@ class CarlaEnvironment:
     def get_evaluation_metrics(self) -> dict:
         """Return metrics specific for evaluation."""
         return {
-            "collisions":      self._collision_count,
-            "distance":        self._total_distance,
-            "red_lights_obeyed": self._red_light_count,
-            "off_road_ticks":  self._off_road_count,
-            "is_off_road":     self._is_off_road,
+            "collisions":          self._collision_count,
+            "distance":            self._total_distance,
+            "red_lights_obeyed":   self._red_light_count,
+            "red_light_violations": self._red_light_violations,
+            "off_road_ticks":      self._off_road_count,
+            "is_off_road":         self._is_off_road,
+            "lane_deviation_avg":  self._lane_deviation,
         }
+
+    def set_traffic_count(self, count: int):
+        """Set the number of NPC vehicles to spawn on next reset()."""
+        self._traffic_count = max(0, count)
+
+    # ------------------------------------------------------------------
+    # Observation vector (for hybrid CNN+MLP policy)
+    # ------------------------------------------------------------------
+
+    def get_observation_vector(self) -> np.ndarray:
+        """
+        Return a 13-dim normalised observation vector encoding:
+
+        [0]  lane_center_offset / 3.0          signed lateral metres [-1,1]
+        [1]  heading_error / 45.0              ego vs road heading  [-1,1]
+        [2]  speed_kmh / 40.0                  normalised speed      [0,1]
+        [3]  acceleration / 5.0               m/s²                  [-1,1]
+        [4]  yaw_rate / 30.0                   deg/s                 [-1,1]
+        [5]  tl_state_code                     0=none 0.33=grn 0.67=yel 1=red
+        [6]  dist_to_stop / 50.0               metres to stop-line   [0,1]
+        [7]  last_steer / 0.6                  normalised steer      [-1,1]
+        [8]  last_throttle                     [0,1]
+        [9]  last_brake                        [0,1]
+        [10] junction_ahead (0 or 1)
+        [11] is_off_road   (0 or 1)
+        [12] steer_oscillation / 10.0          sign-change count     [0,1]
+        """
+        clamp = lambda v, lo, hi: max(lo, min(hi, v))
+        obs = np.array([
+            clamp(self._lane_center_off / 3.0,   -1.0, 1.0),
+            clamp(self._heading_error  / 45.0,   -1.0, 1.0),
+            clamp(self.get_vehicle_speed_kmh() / 40.0, 0.0, 1.5),
+            clamp(self._acceleration / 5.0,      -1.0, 1.0),
+            clamp(self._yaw_rate     / 30.0,     -1.0, 1.0),
+            self._tl_state_code,
+            clamp(self._dist_to_stop / 50.0,      0.0, 1.0),
+            clamp(self._last_steer   / 0.6,      -1.0, 1.0),
+            self._last_throttle,
+            self._last_brake,
+            1.0 if self._is_junction_ahead(20.0) else 0.0,
+            1.0 if self._is_off_road else 0.0,
+            clamp(self._steer_sign_changes / 10.0, 0.0, 1.0),
+        ], dtype=np.float32)
+        return obs
+
+    def apply_action_repeat(self, action: str) -> None:
+        """
+        Apply the same RL action for self._action_repeat simulator ticks.
+        This implements temporal abstraction: the policy runs at ~5 Hz
+        while CARLA ticks at 20 Hz, making behavior smoother.
+        """
+        for _ in range(self._action_repeat):
+            self.apply_action(action)
+            self.tick()
 
     def get_traffic_state(self) -> dict:
         """Return current traffic rule compliance state (for reward shaping)."""
         return {
-            "is_off_road":       self._is_off_road,
-            "stopped_for_red":   self._stopped_for_red,
-            "speed_limit_kmh":   self._get_speed_limit(),
-            "current_speed_kmh": self.get_vehicle_speed_kmh(),
-            "target_speed_kmh":  self._target_speed_kmh,
-            "lane_change_cooldown": self._lane_change_cooldown,
+            "is_off_road":            self._is_off_road,
+            "stopped_for_red":        self._stopped_for_red,
+            "running_red_light":      self._running_red_light,
+            "red_light_violations":   self._red_light_violations,
+            "speed_limit_kmh":        self._get_speed_limit(),
+            "current_speed_kmh":      self.get_vehicle_speed_kmh(),
+            "target_speed_kmh":       self._target_speed_kmh,
+            "lane_change_cooldown":   self._lane_change_cooldown,
+            "lane_deviation":         self._lane_deviation,
+            "lane_center_off":        self._lane_center_off,
+            "heading_error":          self._heading_error,
+            "yaw_rate":               self._yaw_rate,
+            "acceleration":           self._acceleration,
+            "junction_ahead":         self._is_junction_ahead(20.0),
+            "dead_end_ahead":         self._is_dead_end_ahead(),
+            "total_distance":         self._total_distance,
+            "steer_oscillation":      self._steer_sign_changes,
+            "last_steer":             self._last_steer,
+            "last_throttle":          self._last_throttle,
+            "last_brake":             self._last_brake,
         }
 
     def __repr__(self) -> str:
